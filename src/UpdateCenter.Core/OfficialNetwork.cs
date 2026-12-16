@@ -137,7 +137,9 @@ public sealed class PackageDownloader(OfficialNetwork network)
                         throw new InvalidDataException("更新包在查询后已变化，请重新检查。");
                     if (!offer.SizeIsEstimate) total ??= offer.Size;
                 }
-                Data.Write(checkpointPath, new DownloadCheckpoint(offer.Url, etag, total));
+                // A reader can hold the existing record open without allowing replacement.
+                var checkpoint = new DownloadCheckpoint(offer.Url, etag, total);
+                if (checkpoint != saved) Data.Write(checkpointPath, checkpoint);
                 await using var input = await response.Content.ReadAsStreamAsync(deadline.Token);
                 await using (var output = new FileStream(partial, FileMode.OpenOrCreate, FileAccess.Write, FileShare.None, 131072, true))
                 {
@@ -169,7 +171,7 @@ public sealed class PackageDownloader(OfficialNetwork network)
                 }
                 // Only a clean EOF records an actual length for an unknown-size
                 // transfer. Cancellation retains null and cannot promote a prefix.
-                Data.Write(checkpointPath, new DownloadCheckpoint(offer.Url, etag, offset));
+                if (total == null) Data.Write(checkpointPath, checkpoint with { Length = offset });
                 ct.ThrowIfCancellationRequested();
                 File.Move(partial, destination); return;
             }

@@ -48,9 +48,19 @@ public static class Data
     {
         NoLinks(path); Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-        { JsonSerializer.Serialize(stream, value, Json); stream.Flush(true); }
-        File.Move(temporary, path, true);
+        var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        try
+        {
+            using (stream) { JsonSerializer.Serialize(stream, value, Json); stream.Flush(true); }
+            File.Move(temporary, path, true);
+        }
+        catch
+        {
+            // Clean up only the file we created and preserve the original write error.
+            try { File.Delete(temporary); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+            throw;
+        }
     }
 }
 public sealed class UpdateState

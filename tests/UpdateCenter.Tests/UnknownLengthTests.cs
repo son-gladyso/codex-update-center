@@ -95,6 +95,59 @@ public sealed class UnknownLengthTests
         Assert.Equal(bytes, File.ReadAllBytes(path));
     }
 
+    private static OfficialNetwork ResumeNetwork(ReleaseOffer offer) =>
+        new(new Handler(request =>
+        {
+            Assert.Equal(2, request.Headers.Range!.Ranges.Single().From);
+            Assert.Equal(offer.ETag, request.Headers.IfRange!.EntityTag!.Tag);
+            var response = Response([3, 4], true);
+            response.StatusCode = HttpStatusCode.PartialContent;
+            response.Content.Headers.ContentRange = new ContentRangeHeaderValue(2, 3, 4);
+            return response;
+        }));
+
+    [Fact]
+    public async Task MatchingResumeCheckpointCanStayOpenForReading()
+    {
+        using var f = new Fixture();
+        var path = f.File("package.partial", [1, 2])[..^8];
+        var offer = Desktop(4, false);
+        var checkpoint = path + ".checkpoint.json";
+        Data.Write(checkpoint, new DownloadCheckpoint(offer.Url, offer.ETag, 4));
+        using var reader = File.OpenRead(checkpoint);
+        using var network = ResumeNetwork(offer);
+
+        await new PackageDownloader(network).DownloadAsync(offer, path, null, default);
+        Assert.Equal(new byte[] { 1, 2, 3, 4 }, File.ReadAllBytes(path));
+        Assert.Empty(Directory.GetFiles(f.Root, "*.tmp"));
+    }
+
+    [Fact]
+    public async Task FailedCheckpointReplacementPreservesPrefixAndCleansUpTemporaryFile()
+    {
+        using var f = new Fixture();
+        var path = f.File("package.partial", [1, 2])[..^8];
+        var offer = Desktop(PackageDownloader.MaximumBytes, true);
+        var checkpoint = path + ".checkpoint.json";
+        var original = new DownloadCheckpoint(offer.Url, offer.ETag, null);
+        Data.Write(checkpoint, original);
+        using var network = ResumeNetwork(offer);
+        var downloader = new PackageDownloader(network);
+        using (File.OpenRead(checkpoint))
+        {
+            var error = await Record.ExceptionAsync(() => downloader.DownloadAsync(offer, path, null, default));
+            Assert.True(error is IOException or UnauthorizedAccessException);
+            Assert.Equal(original, Data.Read<DownloadCheckpoint>(checkpoint));
+            Assert.Equal(new byte[] { 1, 2 }, File.ReadAllBytes(path + ".partial"));
+            Assert.False(File.Exists(path));
+            Assert.Empty(Directory.GetFiles(f.Root, "*.tmp"));
+        }
+
+        await downloader.DownloadAsync(offer, path, null, default);
+        Assert.Equal(original with { Length = 4 }, Data.Read<DownloadCheckpoint>(checkpoint));
+        Assert.Equal(new byte[] { 1, 2, 3, 4 }, File.ReadAllBytes(path));
+    }
+
     [Fact]
     public async Task OverlongRangeCannotBePromotedAsCompleteOnRetry()
     {
