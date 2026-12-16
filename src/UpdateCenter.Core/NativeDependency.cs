@@ -9,13 +9,16 @@ public static class NativeDependency
     // ranges avoid repeatedly discarding a whole transfer through a slow proxy.
     internal static async Task DownloadAsync(OfficialNetwork network, string url, string path, CancellationToken ct, IProgress<string>? progress = null)
     {
-        const long chunk = 1024 * 1024, maximum = 1024L * 1024 * 1024;
+        const int chunk = 1024 * 1024;
+        const long maximum = 1024L * 1024 * 1024;
         Data.NoLinks(path); Data.NoLinks(path + ".partial");
         if (File.Exists(path)) return; // Caller must verify the exact signed integrity.
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         await using (var output = new FileStream(path + ".partial", FileMode.OpenOrCreate, FileAccess.Write, FileShare.None, 131072, true))
         {
             output.Position = output.Length;
+            // Verify each bounded response before extending the recoverable prefix.
+            var buffer = new byte[chunk + 1];
             long? total = null; var failures = 0;
             while (total == null || output.Length < total)
             {
@@ -27,20 +30,31 @@ public static class NativeDependency
                     using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(TimeSpan.FromMinutes(2));
                     using var response = await network.SendAsync(new(url), HttpMethod.Get, offset, null, deadline.Token, Math.Min(offset + chunk - 1, (total ?? maximum) - 1));
                     var range = response.Content.Headers.ContentRange;
-                    if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable && range?.Length == offset && offset > 0) break;
+                    if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
+                    {
+                        // Only a fresh resume can discover a completed partial this way.
+                        // Once a total is known, the loop always requests bytes below it.
+                        if (total == null && offset > 0 && range is { HasRange: false } &&
+                            range.Unit.Equals("bytes", StringComparison.OrdinalIgnoreCase) && range.Length == offset)
+                            break;
+                        throw new InvalidDataException("Native package range end mismatch.");
+                    }
                     response.EnsureSuccessStatusCode();
-                    if (response.StatusCode != HttpStatusCode.PartialContent || range?.From != offset || range.To == null || range.Length is not > 0 ||
-                        range.Length > maximum || range.To < offset || range.To >= range.Length || range.To - offset + 1 > chunk || total != null && total != range.Length)
+                    if (response.StatusCode != HttpStatusCode.PartialContent || range?.From != offset || range.To == null ||
+                        !range.Unit.Equals("bytes", StringComparison.OrdinalIgnoreCase) ||
+                        response.Content.Headers.ContentEncoding.Any(e => !e.Equals("identity", StringComparison.OrdinalIgnoreCase)) ||
+                        range.Length is not > 0 || range.Length > maximum || range.To < offset || range.To >= range.Length ||
+                        range.To - offset + 1 > chunk || total != null && total != range.Length)
                         throw new InvalidDataException("Native package range response mismatch.");
+                    var expected = checked((int)(range.To.Value - offset + 1));
+                    if (response.Content.Headers.ContentLength is long declared && declared != expected)
+                        throw new InvalidDataException("Native package range length mismatch.");
                     total = range.Length;
                     await using var input = await response.Content.ReadAsStreamAsync(deadline.Token);
-                    var buffer = new byte[131072]; var remaining = range.To.Value - offset + 1;
-                    while (remaining > 0)
-                    {
-                        var count = await input.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, remaining)), deadline.Token);
-                        if (count == 0) throw new IOException("Truncated native package range.");
-                        await output.WriteAsync(buffer.AsMemory(0, count), deadline.Token); remaining -= count;
-                    }
+                    await input.ReadExactlyAsync(buffer.AsMemory(0, expected), deadline.Token);
+                    if (await input.ReadAsync(buffer.AsMemory(expected, 1), deadline.Token) != 0)
+                        throw new InvalidDataException("Native package range contains extra bytes.");
+                    await output.WriteAsync(buffer.AsMemory(0, expected), deadline.Token);
                     await output.FlushAsync(deadline.Token); output.Flush(true); failures = 0;
                     progress?.Report($"原生组件 {output.Length / 1048576.0:F1} / {total.Value / 1048576.0:F1} MiB · 支持暂停续传");
                 }
@@ -49,6 +63,7 @@ public static class NativeDependency
             }
             output.Flush(true);
         }
+        ct.ThrowIfCancellationRequested();
         File.Move(path + ".partial", path);
     }
 
