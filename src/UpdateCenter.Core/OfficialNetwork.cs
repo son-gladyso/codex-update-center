@@ -20,6 +20,9 @@ public sealed class OfficialNetwork : IDisposable
             !(uri.Host == "registry.npmjs.org" || uri.Host == "persistent.oaistatic.com"))
             throw new InvalidDataException("更新地址不在官方来源清单中 / Update source not allowed.");
     }
+    internal static bool IsStrongETag(string? value) =>
+        EntityTagHeaderValue.TryParse(value, out var tag) && !tag.IsWeak && tag.Tag != "*" && tag.ToString() == value;
+
     internal async Task<HttpResponseMessage> SendAsync(Uri uri, HttpMethod method, long offset, string? etag, CancellationToken ct, long? rangeEnd = null)
     {
         for (var redirects = 0; redirects <= 5; redirects++)
@@ -90,6 +93,7 @@ public sealed class PackageDownloader(OfficialNetwork network)
     public const long MaximumBytes = 4L * 1024 * 1024 * 1024;
     public async Task DownloadAsync(ReleaseOffer offer, string destination, IProgress<string>? progress, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         OfficialNetwork.Validate(new(offer.Url)); Data.NoLinks(destination);
         Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
         var partial = destination + ".partial"; var checkpointPath = destination + ".checkpoint.json";
@@ -101,16 +105,22 @@ public sealed class PackageDownloader(OfficialNetwork network)
             {
                 var saved = Data.Read<DownloadCheckpoint>(checkpointPath);
                 var offset = File.Exists(partial) ? new FileInfo(partial).Length : 0;
-                if (offset > 0 && (saved == null || saved.Url != offer.Url || string.IsNullOrEmpty(saved.ETag) || saved.ETag.StartsWith("W/", StringComparison.Ordinal)))
+                if (offset > 0 && (saved == null || saved.Url != offer.Url || !OfficialNetwork.IsStrongETag(saved.ETag)))
                     throw new InvalidDataException("已有断点缺少可验证的包身份，请保留现场并重新准备到新目录。");
                 if (offset > MaximumBytes || saved?.Length is <= 0 or > MaximumBytes ||
                     offset > 0 && (offer.ETag != null && saved!.ETag != offer.ETag ||
                         offer.Kind == InstallKind.DesktopMsix && !offer.SizeIsEstimate && saved!.Length != null && saved.Length != offer.Size))
                     throw new InvalidDataException("已有断点不符合候选身份或大小限制，请保留现场并重新准备。");
-                if (offset > 0 && offset == saved!.Length) { File.Move(partial, destination); return; }
+                if (offset > 0 && offset == saved!.Length)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    File.Move(partial, destination); return;
+                }
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(TimeSpan.FromHours(2));
                 using var response = await network.SendAsync(new(offer.Url), HttpMethod.Get, offset, saved?.ETag, deadline.Token);
                 response.EnsureSuccessStatusCode();
+                if (response.Content.Headers.ContentEncoding.Any(e => !e.Equals("identity", StringComparison.OrdinalIgnoreCase)))
+                    throw new InvalidDataException("Unexpected package content encoding.");
                 var etag = response.Headers.ETag?.ToString();
                 var range = response.Content.Headers.ContentRange;
                 long? total = offset > 0 ? range?.Length : response.Content.Headers.ContentLength;
@@ -143,18 +153,24 @@ public sealed class PackageDownloader(OfficialNetwork network)
                         }
                         if (offset + read > MaximumBytes || total != null && offset + read > total)
                             throw new InvalidDataException("Artifact size limit or declared length exceeded.");
+                        // A full-length partial is recoverable without a request. Check EOF
+                        // before the last write so an overlong response cannot become one.
+                        if (offset + read == total && await input.ReadAsync(new byte[1], stall.Token) != 0)
+                            throw new InvalidDataException("Artifact contains bytes past the declared length.");
                         await output.WriteAsync(buffer.AsMemory(0, read), deadline.Token); offset += read;
                         if (DateTimeOffset.UtcNow - last > TimeSpan.FromMilliseconds(250))
                         {
                             progress?.Report(total is long length ? $"下载 {offset / 1048576.0:F1} / {length / 1048576.0:F1} MiB · {offset * 100.0 / length:F1}%" : $"已下载 {offset / 1048576.0:F1} MiB · 总大小未知");
                             last = DateTimeOffset.UtcNow;
                         }
+                        if (offset == total) break;
                     }
                     await output.FlushAsync(deadline.Token); output.Flush(true);
                 }
                 // Only a clean EOF records an actual length for an unknown-size
                 // transfer. Cancellation retains null and cannot promote a prefix.
                 Data.Write(checkpointPath, new DownloadCheckpoint(offer.Url, etag, offset));
+                ct.ThrowIfCancellationRequested();
                 File.Move(partial, destination); return;
             }
             catch (Exception e) when (attempt < 2 && !ct.IsCancellationRequested && (e is HttpRequestException or IOException or OperationCanceledException))
